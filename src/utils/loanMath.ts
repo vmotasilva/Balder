@@ -11,6 +11,22 @@ const isoDaysBetween = (from: string, to: string): number =>
   Math.round((new Date(to + 'T12:00:00').getTime() - new Date(from + 'T12:00:00').getTime()) / 86400000);
 
 /**
+ * Divisor da regra de valor presente (sem arredondar): (1 + i × dias até o vencimento de referência / 30) ×
+ * (1 + i)^meses à frente. "Vencimento de referência" é o primeiro vencimento do calendário da parcela que
+ * cai na data do pagamento ou depois dela. No vencimento ou depois, o divisor é 1.
+ */
+function presentValueDivisor(dueDateStr: string, paymentDateStr: string, monthlyRatePercent: number): number {
+  if (isoDaysBetween(paymentDateStr, dueDateStr) <= 0 || monthlyRatePercent <= 0) return 1;
+  const i = monthlyRatePercent / 100;
+  // Meses inteiros entre o vencimento de referência (1º vencimento >= pagamento) e o da parcela
+  let monthsAhead = 0;
+  while (monthsAhead < 600 && isoAddMonths(dueDateStr, -(monthsAhead + 1)) >= paymentDateStr) monthsAhead++;
+  const referenceDue = isoAddMonths(dueDateStr, -monthsAhead);
+  const proRataDays = isoDaysBetween(paymentDateStr, referenceDue);
+  return (1 + i * (proRataDays / 30)) * Math.pow(1 + i, monthsAhead);
+}
+
+/**
  * Valor de uma parcela paga antes do vencimento (mesma regra da planilha, "Valor p/ Quitar Hoje"):
  *
  *   Valor da parcela / ((1 + i × (Vencimento − Data do pagamento) / 30) × (1 + i)^(Nº da parcela − 1))
@@ -45,14 +61,7 @@ export function calculatePresentValue(
     return { discountedAmount: nominalAmount, discountAmount: 0, discountPercent: 0, daysToDueDate: Math.max(0, days) };
   }
 
-  const i = monthlyRatePercent / 100;
-  // Meses inteiros entre o vencimento de referência (1º vencimento >= pagamento) e o da parcela
-  let monthsAhead = 0;
-  while (monthsAhead < 600 && isoAddMonths(dueDateStr, -(monthsAhead + 1)) >= paymentDateStr) monthsAhead++;
-  const referenceDue = isoAddMonths(dueDateStr, -monthsAhead);
-  const proRataDays = isoDaysBetween(paymentDateStr, referenceDue);
-
-  const divisor = (1 + i * (proRataDays / 30)) * Math.pow(1 + i, monthsAhead);
+  const divisor = presentValueDivisor(dueDateStr, paymentDateStr, monthlyRatePercent);
   const roundedDiscounted = Math.round((nominalAmount / divisor) * 100) / 100;
   const discount = Math.max(0, Math.round((nominalAmount - roundedDiscounted) * 100) / 100);
   const percent = Math.round((discount / nominalAmount) * 10000) / 100;
@@ -230,4 +239,135 @@ export function groupLoanMovements(
   });
 
   return result;
+}
+
+export interface RenegotiationInstallment {
+  dueDate: string; // ISO yyyy-mm-dd
+  amount: number;
+}
+
+export type PrepayMode = 'LAST' | 'NEXT';
+
+export interface LoanRenegotiationInput {
+  /** Parcelas em aberto do contrato, em qualquer ordem. */
+  openInstallments: RenegotiationInstallment[];
+  /** Data em que o pagamento e a renegociação acontecem. */
+  simulationDate: string;
+  /** Taxa mensal do contrato (%), usada para descontar as parcelas antecipadas e o saldo devedor. */
+  contractRatePercent: number;
+  /** Quantas parcelas pagar agora com desconto (0 = só renegociar). */
+  prepayCount: number;
+  /** Quais parcelas pagar: as últimas (maior desconto) ou as próximas. */
+  prepayMode: PrepayMode;
+  /** Renegociar o saldo restante em N parcelas; null = manter as parcelas restantes como estão. */
+  newInstallmentCount: number | null;
+  /** Taxa mensal (%) da renegociação; padrão é a do contrato. */
+  newRatePercent?: number;
+}
+
+export interface LoanRenegotiationResult {
+  prepaid: Array<RenegotiationInstallment & { payToday: number; discount: number }>;
+  /** Total pago hoje pelas parcelas antecipadas. */
+  payTodayTotal: number;
+  /** Valor nominal das parcelas antecipadas. */
+  prepaidNominal: number;
+  /** Desconto obtido na antecipação. */
+  prepaidDiscount: number;
+  /** Saldo restante (valor presente) que é renegociado ou segue no contrato. */
+  remainingDebtToday: number;
+  remainingNominal: number;
+  /** Parcelas que seguem depois da simulação. */
+  newSchedule: RenegotiationInstallment[];
+  newInstallmentValue: number;
+  newTotalNominal: number;
+  newCount: number;
+  renegotiated: boolean;
+  firstDueDate: string;
+  lastDueDate: string;
+  // Comparação com não fazer nada
+  currentCount: number;
+  currentInstallmentValue: number;
+  currentTotalNominal: number;
+  currentLastDueDate: string;
+  /** Total que ainda será desembolsado no cenário (pago hoje + parcelas novas) e quanto isso poupa. */
+  scenarioTotalCost: number;
+  totalSaving: number;
+  /** Quanto a parcela mensal cai (positivo) ou sobe (negativo). */
+  installmentChange: number;
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * Simula pagar parcelas antes do vencimento (com desconto a valor presente) e, em seguida, renegociar o saldo
+ * restante em outra quantidade de parcelas pela Tabela Price. O saldo é o valor presente das parcelas restantes
+ * (mesma regra do "Valor p/ Quitar Hoje"), e a parcela nova P satisfaz
+ *   saldo = Σ P / divisor(vencimento k),  k = 1..N
+ * com vencimentos mensais a partir da primeira parcela restante. Com a mesma taxa e as mesmas datas, renegociar
+ * na quantidade que já restava devolve a parcela original.
+ */
+export function simulateLoanRenegotiation(input: LoanRenegotiationInput): LoanRenegotiationResult {
+  const { simulationDate, contractRatePercent, prepayMode } = input;
+  const open = [...input.openInstallments].sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  const count = Math.max(0, Math.min(open.length, Math.floor(input.prepayCount)));
+
+  const prepaidItems = prepayMode === 'LAST' ? open.slice(open.length - count) : open.slice(0, count);
+  const remaining = prepayMode === 'LAST' ? open.slice(0, open.length - count) : open.slice(count);
+
+  const prepaid = prepaidItems.map((inst) => {
+    const pv = calculatePresentValue(inst.amount, inst.dueDate, simulationDate, contractRatePercent);
+    return { ...inst, payToday: pv.discountedAmount, discount: pv.discountAmount };
+  });
+  const payTodayTotal = round2(prepaid.reduce((s, p) => s + p.payToday, 0));
+  const prepaidNominal = round2(prepaid.reduce((s, p) => s + p.amount, 0));
+
+  const remainingNominal = round2(remaining.reduce((s, p) => s + p.amount, 0));
+  const remainingDebtToday = round2(
+    remaining.reduce((s, p) => s + calculatePresentValue(p.amount, p.dueDate, simulationDate, contractRatePercent).discountedAmount, 0)
+  );
+
+  const renegotiated = input.newInstallmentCount !== null && remaining.length > 0;
+  const newCount = renegotiated ? Math.max(1, Math.floor(input.newInstallmentCount as number)) : remaining.length;
+  const newRate = input.newRatePercent ?? contractRatePercent;
+
+  let newSchedule: RenegotiationInstallment[];
+  let newInstallmentValue: number;
+  if (renegotiated) {
+    const firstDue = remaining[0].dueDate;
+    const dates = Array.from({ length: newCount }, (_, k) => isoAddMonths(firstDue, k));
+    const annuityFactor = dates.reduce((sum, d) => sum + 1 / presentValueDivisor(d, simulationDate, newRate), 0);
+    newInstallmentValue = round2(remainingDebtToday / annuityFactor);
+    newSchedule = dates.map((dueDate) => ({ dueDate, amount: newInstallmentValue }));
+  } else {
+    newSchedule = remaining;
+    newInstallmentValue = remaining.length ? round2(remainingNominal / remaining.length) : 0;
+  }
+
+  const newTotalNominal = round2(newSchedule.reduce((s, p) => s + p.amount, 0));
+  const currentTotalNominal = round2(open.reduce((s, p) => s + p.amount, 0));
+  const scenarioTotalCost = round2(payTodayTotal + newTotalNominal);
+  const currentInstallmentValue = open.length ? round2(currentTotalNominal / open.length) : 0;
+
+  return {
+    prepaid,
+    payTodayTotal,
+    prepaidNominal,
+    prepaidDiscount: round2(prepaidNominal - payTodayTotal),
+    remainingDebtToday,
+    remainingNominal,
+    newSchedule,
+    newInstallmentValue,
+    newTotalNominal,
+    newCount: newSchedule.length,
+    renegotiated,
+    firstDueDate: newSchedule[0]?.dueDate ?? '',
+    lastDueDate: newSchedule[newSchedule.length - 1]?.dueDate ?? '',
+    currentCount: open.length,
+    currentInstallmentValue,
+    currentTotalNominal,
+    currentLastDueDate: open[open.length - 1]?.dueDate ?? '',
+    scenarioTotalCost,
+    totalSaving: round2(currentTotalNominal - scenarioTotalCost),
+    installmentChange: round2(currentInstallmentValue - newInstallmentValue),
+  };
 }
