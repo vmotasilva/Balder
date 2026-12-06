@@ -30,6 +30,7 @@ import { buildMonthlyProjectionGrid } from '../utils/projectionMath';
 import { Modal } from '../components/Modal';
 import { NumberInput } from '../components/NumberInput';
 import { InfoButton } from '../components/InfoButton';
+import { LoanRenegotiationSimulator } from '../components/LoanRenegotiationSimulator';
 import { DateInput } from '../components/DateInput';
 
 export type RowSimMode = 'NORMAL' | 'ANTECIPAR' | 'PAUSAR' | 'CUSTOM';
@@ -2106,6 +2107,10 @@ export const LoansPage: React.FC<{ openSimulatorSignal?: number }> = ({ openSimu
                     );
                   })()}
                 </div>
+              )}
+
+              {selectedGroup && !archivedLoanGroups.includes(selectedGroup.groupId) && (
+                <LoanRenegotiationSimulator key={selectedGroup.groupId} group={selectedGroup} />
               )}
             </div>
           )}
